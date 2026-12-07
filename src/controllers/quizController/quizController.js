@@ -2,6 +2,47 @@ const { Quiz, Question, Submission, StudentProgress, User } = require('../../mod
 const { Op } = require('sequelize');
 const http = require('http');
 
+const isAdminUser = (user) => {
+  const role = (user?.role || '').toLowerCase();
+  return ['superadmin', 'admin', 'teacher', 'tutor'].includes(role);
+};
+
+// Returns null for admins (unrestricted), or a Set of completed quiz IDs for students
+const getCompletedQuizIdSet = async (user) => {
+  if (isAdminUser(user)) return null;
+  const completed = new Set();
+  if (!user?.id) return completed;
+  try {
+    if (Submission) {
+      const subs = await Submission.findAll({
+        where: { user_id: Number(user.id) },
+        attributes: ['quiz_id']
+      });
+      subs.forEach((s) => {
+        if (s.quiz_id) completed.add(Number(s.quiz_id));
+      });
+    }
+    if (StudentProgress) {
+      const progs = await StudentProgress.findAll({
+        where: { user_id: Number(user.id), task_type: 'quiz' },
+        attributes: ['task_id']
+      });
+      progs.forEach((p) => {
+        if (p.task_id) completed.add(Number(p.task_id));
+      });
+    }
+  } catch (err) {
+    console.warn('getCompletedQuizIdSet warning:', err.message);
+  }
+  return completed;
+};
+
+const sanitizeQuestionForStudent = (qObj) => {
+  if (!qObj || typeof qObj !== 'object') return qObj;
+  const { correct_answer, answer, explanation, ...safe } = qObj;
+  return safe;
+};
+
 // Helper to normalize options
 const formatOptions = (options) => {
   if (!options) return options;
@@ -289,13 +330,24 @@ const getAllQuizzes = async (req, res) => {
       order: [['id', 'ASC']]
     });
 
+    const completedQuizIds = (includeQuestions === 'true' || includeQuestions === '1')
+      ? await getCompletedQuizIdSet(req.user)
+      : null;
+
     const formattedQuizzes = quizzes.map(quiz => {
       const q = quiz.toJSON();
+      const allowAnswers = completedQuizIds === null || completedQuizIds.has(Number(q.id));
       if (q.questions) {
-        q.questions = q.questions.map(question => ({
-          ...question,
-          options: formatOptions(question.options)
-        }));
+        q.questions = q.questions.map(question => {
+          const formatted = {
+            ...question,
+            options: formatOptions(question.options)
+          };
+          return allowAnswers ? formatted : sanitizeQuestionForStudent(formatted);
+        });
+      }
+      if (!allowAnswers) {
+        q.answers_locked = true;
       }
       return q;
     });
@@ -328,12 +380,20 @@ const getQuizById = async (req, res) => {
       return res.status(404).json({ message: 'Quiz not found' });
     }
 
+    const completedQuizIds = await getCompletedQuizIdSet(req.user);
     const quizData = quiz.toJSON();
+    const allowAnswers = completedQuizIds === null || completedQuizIds.has(Number(quizData.id));
     if (quizData.questions) {
-      quizData.questions = quizData.questions.map(q => ({
-        ...q,
-        options: formatOptions(q.options)
-      }));
+      quizData.questions = quizData.questions.map(q => {
+        const formatted = {
+          ...q,
+          options: formatOptions(q.options)
+        };
+        return allowAnswers ? formatted : sanitizeQuestionForStudent(formatted);
+      });
+    }
+    if (!allowAnswers) {
+      quizData.answers_locked = true;
     }
 
     res.status(200).json({
@@ -365,13 +425,22 @@ const getQuizzesByField = async (req, res) => {
       order: [['id', 'ASC']]
     });
 
+    const completedQuizIds = await getCompletedQuizIdSet(req.user);
+
     const formattedQuizzes = quizzes.map(quiz => {
       const q = quiz.toJSON();
+      const allowAnswers = completedQuizIds === null || completedQuizIds.has(Number(q.id));
       if (q.questions) {
-        q.questions = q.questions.map(question => ({
-          ...question,
-          options: formatOptions(question.options)
-        }));
+        q.questions = q.questions.map(question => {
+          const formatted = {
+            ...question,
+            options: formatOptions(question.options)
+          };
+          return allowAnswers ? formatted : sanitizeQuestionForStudent(formatted);
+        });
+      }
+      if (!allowAnswers) {
+        q.answers_locked = true;
       }
       return q;
     });
@@ -536,13 +605,14 @@ const submitQuiz = async (req, res) => {
     }
 
     // Save into Submission & StudentProgress if database is active
+    const resolvedUserId = Number(user_id || req.user?.id) || null;
     let submissionRecord = null;
     try {
-      if (Submission && user_id) {
+      if (Submission && resolvedUserId) {
         submissionRecord = await Submission.create({
           organization_id: organization_id || quiz.organization_id || 1,
           quiz_id: quiz.id,
-          user_id: Number(user_id),
+          user_id: resolvedUserId,
           score: earnedMarks,
           total_marks: totalMarks,
           answers_json: JSON.stringify(answers || {}),
@@ -551,10 +621,10 @@ const submitQuiz = async (req, res) => {
         });
       }
 
-      if (StudentProgress && user_id) {
+      if (StudentProgress && resolvedUserId) {
         await StudentProgress.create({
           organization_id: organization_id || quiz.organization_id || 1,
-          user_id: Number(user_id),
+          user_id: resolvedUserId,
           task_id: quiz.id,
           task_type: 'quiz',
           score: earnedMarks

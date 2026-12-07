@@ -1,4 +1,39 @@
-const { Question, Quiz } = require('../../models');
+const { Question, Quiz, Submission, StudentProgress } = require('../../models');
+
+const isAdminUser = (user) => {
+  const role = (user?.role || '').toLowerCase();
+  return ['superadmin', 'admin', 'teacher', 'tutor'].includes(role);
+};
+
+const hasStudentCompletedQuiz = async (user, quizId) => {
+  if (isAdminUser(user)) return true;
+  if (!user?.id || !quizId) return false;
+  try {
+    if (Submission) {
+      const sub = await Submission.findOne({
+        where: { quiz_id: Number(quizId), user_id: Number(user.id) },
+        attributes: ['id']
+      });
+      if (sub) return true;
+    }
+    if (StudentProgress) {
+      const prog = await StudentProgress.findOne({
+        where: { task_id: Number(quizId), task_type: 'quiz', user_id: Number(user.id) },
+        attributes: ['id']
+      });
+      if (prog) return true;
+    }
+  } catch (err) {
+    console.warn('Completion check warning:', err.message);
+  }
+  return false;
+};
+
+const sanitizeQuestionForStudent = (qObj) => {
+  if (!qObj || typeof qObj !== 'object') return qObj;
+  const { correct_answer, answer, explanation, ...safe } = qObj;
+  return safe;
+};
 
 let questionColumnsEnsured = false;
 const ensureQuestionColumns = async () => {
@@ -142,16 +177,19 @@ const getQuestionsByQuizId = async (req, res) => {
       order: [['id', 'ASC']]
     });
 
+    const allowAnswers = await hasStudentCompletedQuiz(req.user, quiz_id);
+
     const formattedQuestions = questions.map(q => {
       const item = q.toJSON();
       item.options = formatOptions(item.options);
-      return item;
+      return allowAnswers ? item : sanitizeQuestionForStudent(item);
     });
 
     res.status(200).json({
       message: `Questions for quiz "${quiz.title}" fetched successfully`,
       quizId: quiz.id,
       quizTitle: quiz.title,
+      answers_locked: !allowAnswers,
       total: formattedQuestions.length,
       questions: formattedQuestions
     });
@@ -185,10 +223,12 @@ const getQuestionById = async (req, res) => {
 
     const item = question.toJSON();
     item.options = formatOptions(item.options);
+    const allowAnswers = await hasStudentCompletedQuiz(req.user, question.quiz_id);
 
     res.status(200).json({
       message: 'Question fetched successfully',
-      question: item
+      answers_locked: !allowAnswers,
+      question: allowAnswers ? item : sanitizeQuestionForStudent(item)
     });
   } catch (error) {
     console.error('Error in getQuestionById:', error);
